@@ -1,76 +1,31 @@
 // Defer
 // =====
-// @desc Defer block and autofree attribute in C (or C++)
-// @author: Jonas Everaert
+// @desc Defer block, autofree, autoclose_file_by_path and autoclose_file_by_fd
+// attributes in C (or C++)
+// @author: Jonas Everaert (slightly modified for auto file/fd closing with
+// google llm and read/tested with
+// 'valgrind --leak-check=full --show-leak-kinds=all --track-fds=yes'
+// by kotsmotritnastul so dont blame original author if something with autoclose
+// will go wrong)
 //
 // Instructions:
 // ------------
 // Do this:
 //    #define DEFER_IMPL
-// before you include this file in *one* C or C++ file to create the implementation.
+// before you include this file in *one* C or C++ file to create the
+// implementation.
 //
-// i.e. it should look like this:
-// #include ...
-// #include ...
-// #include ...
-// #define DEFER_IMPL
-// #include "defer.h"
-//
-// You can #define DEFER_NO_AUTOFREE_IMPL to only include the defer implementation and
-// avoid importing <stdlib.h>. `DEFERDEF void autofree_var(void* ptr);` can then be
-// implemented by yourself, if you need it, which can use your own allocator.
-//
-// Compiler-specific Instructions:
-// ------------------------------
-// - Clang on non-Apple platforms:
-//      The blocks runtime needs to be installed, e.g.:
-//          sudo apt-get install libblocksruntime-dev
-//      And cflags: -fblock -lBlocksRuntime
-// - GCC:
-//      Only the GCC "nested functions" and "statement expressions"
-//      need to be enabled.
-// - MSVC: TODO (https://stackoverflow.com/a/1828587/14874405)
-// - ICC: works like GCC
-// - zig cc: see clang
-//
-// Usage:
-// -----
-// ## Autofree
-// ```c
-// {
-// 		autofree int* i = malloc(sizeof(int));
-// 		printf("%d\n", i);
-// 		// i freed here
-// }
-// ```
-//
-// ## Defer
-// ```c
-// int* create_my_int() {
-//   return malloc(sizeof(int));
-// }
-//
-// void destroy_my_int(int* i) {
-//   free(i);
-// }
-//
-// int main(void) {
-//   int* i = create_my_int();
-//   defer({
-//     destroy_my_int(i);
-//   });
-//   printf("%d\n", i);
-//   // defer block is executed here, freeing i
-// }
-// ```
-//
-// See end of file for examples
-//
+// Optional macros before including:
+//    #define DEFER_NO_AUTOFREE_IMPL       - avoid importing <stdlib.h>
+//    #define DEFER_NO_AUTOCLOSE_FILE_IMPL - avoid importing <stdio.h>
+//    #define DEFER_NO_AUTOCLOSE_FD_IMPL   - avoid importing <unistd.h>
+//    #define DEFERDEF_STATIC              - make functions static
+//    #define DEFER_PREFIX my_prefix_      - add prefix to generated functions
 
 #ifndef _DEFER_H
 #define _DEFER_H
 
-#define DEFER_VERSION 1
+#define DEFER_VERSION 2
 
 #ifndef DEFERDEF
 #ifdef DEFERDEF_STATIC
@@ -89,94 +44,96 @@
 #define _DEFER_PREFIX(b) b
 #endif
 
+// Attributes for automatic resource cleanup
 #define autofree __attribute__((cleanup(_DEFER_PREFIX(autofree_var))))
+#define autoclose_file_by_path                                                 \
+  __attribute__((cleanup(_DEFER_PREFIX(autoclose_file_by_path_var))))
+#define autoclose_file_by_fd                                                   \
+  __attribute__((cleanup(_DEFER_PREFIX(autoclose_file_by_fd_var))))
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Compiler-specific definitions
+// Compiler-specific definitions for defer
 #if defined(__GNUC__) && !defined(__clang__)
-    // GCC/ICC
-    typedef void (*defer_block)(void);
-    #define defer_block_create(body) ({ void __fn__(void) body; __fn__; })
-    #define defer(body) defer_block __attribute__((unused)) __attribute((cleanup(_DEFER_PREFIX(do_defer)))) _DEFER_CONCAT(__defer, __COUNTER__) = defer_block_create(body)
+// GCC/ICC
+typedef void (*defer_block)(void);
+#define defer_block_create(body)                                               \
+  ({                                                                           \
+    void __fn__(void) body;                                                    \
+    __fn__;                                                                    \
+  })
+#define defer(body)                                                            \
+  defer_block __attribute__((unused))                                          \
+  __attribute__((cleanup(_DEFER_PREFIX(do_defer))))                            \
+  _DEFER_CONCAT(__defer, __COUNTER__) = defer_block_create(body)
 #elif defined(__clang__)
-    // Clang/zig cc
-    typedef void (^defer_block)(void);
-    #define defer_block_create(body) ^body
-    #define defer(body) defer_block __attribute__((unused)) __attribute__((cleanup(_DEFER_PREFIX(do_defer)))) _DEFER_CONCAT(__defer, __COUNTER__) = defer_block_create(body)
+// Clang/zig cc
+typedef void (^defer_block)(void);
+#define defer_block_create(body) ^body
+#define defer(body)                                                            \
+  defer_block __attribute__((unused))                                          \
+  __attribute__((cleanup(_DEFER_PREFIX(do_defer))))                            \
+  _DEFER_CONCAT(__defer, __COUNTER__) = defer_block_create(body)
 #else
-	#error "Compiler not compatible with defer library"
+#error "Compiler not compatible with defer library"
 #endif
 
-DEFERDEF inline void _DEFER_PREFIX(do_defer)(defer_block* ptr);
-DEFERDEF inline void _DEFER_PREFIX(autofree_var)(void* ptr);
+// Function declarations
+DEFERDEF void _DEFER_PREFIX(do_defer)(defer_block *ptr);
+DEFERDEF void _DEFER_PREFIX(autofree_var)(void *ptr);
+DEFERDEF void _DEFER_PREFIX(autoclose_file_by_path_var)(void *ptr);
+DEFERDEF void _DEFER_PREFIX(autoclose_file_by_fd_var)(int *fd);
 
 #ifdef DEFER_IMPL
-// defer
-DEFERDEF inline void _DEFER_PREFIX(do_defer)(defer_block* ptr) {
-	(*ptr)();
+
+// 1. Defer implementation
+DEFERDEF void _DEFER_PREFIX(do_defer)(defer_block *ptr) {
+  if (ptr && *ptr) {
+    (*ptr)();
+  }
 }
 
+// 2. Autofree implementation
 #ifndef DEFER_NO_AUTOFREE_IMPL
 #include <stdlib.h>
 
-// autofree
-DEFERDEF inline void _DEFER_PREFIX(autofree_var)(void* ptr) {
-	free(*(void**)ptr);
+DEFERDEF void _DEFER_PREFIX(autofree_var)(void *ptr) {
+  void *p = *(void **)ptr;
+  if (p != NULL) {
+    free(p);
+  }
 }
 #endif // DEFER_NO_AUTOFREE_IMPL
-#endif // DEFER_IMPL
 
-// Example //
-#if 0
+// 3. Autoclose FILE* implementation
+#ifndef DEFER_NO_AUTOCLOSE_FILE_IMPL
 #include <stdio.h>
 
-int defer_example(void) {
-	autofree int* i = (int*) malloc(sizeof(int));
-	*i += 1;
-
-	defer({
-		printf("Hello world!!\n");
-	});
-
-  defer({
-      printf("This is executed first\n");
-  });
-
-	return *i;
+DEFERDEF void _DEFER_PREFIX(autoclose_file_by_path_var)(void *ptr) {
+  FILE *fp = *(FILE **)ptr;
+  if (fp != NULL) {
+    fclose(fp);
+  }
 }
-#endif // example
+#endif // DEFER_NO_AUTOCLOSE_FILE_IMPL
+
+// 4. Autoclose file descriptor (int) implementation
+#ifndef DEFER_NO_AUTOCLOSE_FD_IMPL
+#include <unistd.h>
+
+DEFERDEF void _DEFER_PREFIX(autoclose_file_by_fd_var)(int *fd) {
+  if (fd != NULL && *fd >= 0) {
+    close(*fd);
+  }
+}
+#endif // DEFER_NO_AUTOCLOSE_FD_IMPL
+
+#endif // DEFER_IMPL
 
 #ifdef __cplusplus
 }
 #endif
 
-// LICENSE:
-//
-// MIT License
-// 
-// Copyright (c) 2023 Jonas Everaert
-//  
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-// 
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-// 
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
-//
-
-#endif
-
+#endif // _DEFER_H
