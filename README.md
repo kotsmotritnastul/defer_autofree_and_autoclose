@@ -12,6 +12,48 @@ A simple, stb-style single-header library which adds a compile-time defer block 
 }
 ```
 
+## Autoclose
+
+```c
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define DEFER_IMPL
+#include "defer.h"
+
+int main() {
+  char *path_to_file = "/tmp/tmp.txt";
+  autoclose_file_by_path FILE *f = fopen(path_to_file, "w");
+  if (!f) {
+    perror("fopen failed");
+    return 1;
+  }
+  fprintf(f, "test string\n");
+  fflush(f);
+
+  autoclose_file_by_fd int fd = open(path_to_file, O_RDONLY);
+  if (fd < 0) {
+    perror("open failed");
+    return 1;
+  }
+
+  struct stat file_stat;
+  stat(path_to_file, &file_stat);
+
+  autofree char *buf = malloc(file_stat.st_size + 1);
+  if (read(fd, buf, file_stat.st_size) == -1) {
+    perror("syscall read() couldnt read file");
+    return 1;
+  }
+  buf[file_stat.st_size] = '\0';
+  printf("Contents of the file: %s", buf);
+
+  return 0;
+}
+```
+
 ## Defer
 
 ```c
